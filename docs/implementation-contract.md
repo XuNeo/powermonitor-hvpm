@@ -1,3 +1,5 @@
+> Historical desktop-version evidence; superseded by [web-integration.md](web-integration.md).
+
 # Implementation contract
 
 Scope: Monsoon HVPM main channel + simulator, PySide6 desktop, raw-data capture and analysis. Data/control structures live in `models.py`. This document records the module boundaries used by backend, storage and UI.

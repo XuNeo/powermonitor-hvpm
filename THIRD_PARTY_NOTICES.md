@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-本文件记录本分发中包含的第三方源代码及其改动事实。除特别说明的内置（vendored）代码外，其余第三方组件（numpy、PySide6、pyqtgraph、pyusb 等）均由包管理器在安装时从 PyPI 获取，不随本项目源码分发，其条款以各自主页或分发包为准。本文件只陈述来源与改动事实，不构成任何法律结论。
+本文件记录本分发中包含的第三方源代码及其改动事实。除特别说明的内置（vendored）代码外，其余第三方组件（numpy、FastAPI、Uvicorn、React、uPlot、pyusb 等）均由包管理器在安装时从 PyPI 获取，不随本项目源码分发，其条款以各自主页或分发包为准。本文件只陈述来源与改动事实，不构成任何法律结论。
 
 ## 内置的 Monsoon PyMonsoon SDK
 

@@ -38,3 +38,12 @@ artifacts/
 
 # OS / editor cruft
 .DS_Store
+
+# Web builds, dependencies and recorded samples
+frontends/node_modules/
+frontends/dist/
+frontends/test-results/
+frontends/playwright-report/
+*.sqlite*
+.hvpm.lock
+data/

@@ -1,205 +1,367 @@
-import json
+import math
+import struct
+import unittest
+import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 import numpy as np
-import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
-from powermonitor.models import SAMPLE_DTYPE, Quality, SampleBatch, validate_voltage
-from powermonitor.statistics import compute_statistics
-from powermonitor.storage import CaptureReader, CaptureWriter, export_csv, import_csv
-
-
-def samples(count=5000, current=0.1, voltage=3.3, offset=0):
-    a = np.zeros(count, dtype=SAMPLE_DTYPE)
-    a["index"] = np.arange(offset, offset + count)
-    a["time_s"] = a["index"] / 5000
-    a["host_elapsed_s"] = np.floor(a["index"] / 5) / 1000
-    a["current_a"], a["voltage_v"] = current, voltage
-    return a
+from powermonitor._vendor.pymonsoon import HVPM
+from powermonitor._vendor.pymonsoon import Operations as op
+from powermonitor.device.hvpm import Batch, Decoder, Instrument, Protocol, validate_settings
+from powermonitor.recording.store import Store
+from powermonitor.server.app import create_app
 
 
-@pytest.mark.parametrize("voltage", [0.8, 3.3, 13.5])
-def test_voltage_valid(voltage):
-    assert validate_voltage(voltage) == voltage
+def rows(n=1000, start=0, current=0.001, segment=0):
+    data = np.zeros((n, 9))
+    data[:, 0] = start + np.arange(n) / 5000
+    data[:, 1] = segment
+    data[:, 2] = current
+    data[:, 4] = np.nan
+    data[:, 5] = 4
+    data[:, 7] = data[:, 2] * 4
+    return data
 
 
-@pytest.mark.parametrize("voltage", [0, 0.79, 13.51, 3.333, float("nan"), float("inf")])
-def test_voltage_rejected(voltage):
-    with pytest.raises(ValueError):
-        validate_voltage(voltage)
+class SafetyTests(unittest.TestCase):
+    def test_output_bound_before_any_io(self):
+        m = Instrument("test")
+        m.mon = Mock()
+        for v in (
+            4.200001,
+            4.21,
+            10,
+            13.5,
+            -1,
+            0.5,
+            float("nan"),
+            float("inf"),
+            True,
+            "4",
+            10**400,
+        ):
+            with self.subTest(v=repr(v)[:20]), self.assertRaises(ValueError):
+                m.configure({"voltage_v": v})
+        m.mon.setVout.assert_not_called()
+        for v in (0, 0.8, 3.7, 4, 4.1, 4.2):
+            self.assertEqual(validate_settings({"voltage_v": v})["voltage_v"], v)
+        with self.assertRaises(ValueError):
+            validate_settings({"voltage_v": 3.999})
+
+    def test_sampling_rejects_all_configuration_before_sdk(self):
+        m = Instrument("test")
+        m.mon = Mock()
+        m.sampling = True
+        with self.assertRaises(RuntimeError):
+            m.configure({"voltage_v": 4})
+        m.mon.setVout.assert_not_called()
+
+    def test_read_error_does_not_stop_or_reset(self):
+        p = Protocol()
+        p.DEVICE = Mock()
+        p.DEVICE.ctrl_transfer.return_value = b"\xfe\xff\xff\xff"
+        with self.assertRaises(OSError):
+            p.getValue(1, 4)
+        self.assertEqual(p.DEVICE.ctrl_transfer.call_count, 1)
+        p.DEVICE.reset.assert_not_called()
+
+    def test_close_never_resets_usb(self):
+        m = Instrument("test")
+        m.protocol.DEVICE = Mock()
+        with patch("usb.util.dispose_resources") as dispose:
+            m.close()
+        dispose.assert_called_once_with(m.protocol.DEVICE)
+        m.protocol.DEVICE.reset.assert_not_called()
+
+    def test_start_lost_ack_remains_stoppable(self):
+        m = Instrument("test")
+        m.status = Mock(return_value={"voltage_mode": 0})
+        m.mon = Mock()
+        m.mon.StartSampling.side_effect = OSError("lost acknowledgement")
+        m._context = Mock()
+        m._context.Queue.return_value.get.return_value = ("ready", None)
+        m._context.Process.return_value.is_alive.return_value = False
+        with patch("powermonitor.device.hvpm.Decoder"), patch("usb.util.release_interface"):
+            with self.assertRaises(OSError):
+                m.start()
+        self.assertTrue(m.sampling)
+        m._context.Queue.return_value.get.return_value = ("end", None)
+        m.stop()
+        m.mon.stopSampling.assert_called_once()
 
 
-def test_constant_integrals():
-    s = compute_statistics(samples(), 0, 1)
-    assert s.sample_count == 5000
-    assert s.coverage == pytest.approx(1)
-    assert s.mean_current_a == pytest.approx(0.1)
-    assert s.mean_voltage_v == pytest.approx(3.3)
-    assert s.mean_power_w == pytest.approx(0.33)
-    assert s.charge_c == pytest.approx(0.1)
-    assert s.energy_j == pytest.approx(0.33)
-    assert s.charge_mah == pytest.approx(0.1 / 3.6)
-    assert s.energy_mwh == pytest.approx(0.33 / 3.6)
+class DecoderTests(unittest.TestCase):
+    def setUp(self):
+        self.mon = HVPM.Monsoon()
+        p = self.mon.statusPacket = op.statusPacket()
+        for prefix in ("main", "usb", "aux"):
+            setattr(p, prefix + "FineScale", 1000)
+            setattr(p, prefix + "CoarseScale", 1000)
+        p.mainFineZeroOffset = p.mainCoarseZeroOffset = 0
+        p.usbFineZeroOffset = p.usbCoarseZeroOffset = 0
+        self.decoder = Decoder(self.mon)
+        self.seq = 0
+
+    def packet(self, typ, code=200, dropped=0):
+        values = [code] * 6 + [16000, 20000, 0, typ]
+        b = struct.pack("<HBB", dropped, self.seq, 1) + struct.pack(">8H2B", *values)
+        self.seq = (self.seq + 1) % 16
+        return self.decoder.packet(b, 123)
+
+    def calibrate(self):
+        for _ in range(5):
+            self.packet(op.SampleType.ZeroCal, 100)
+        for _ in range(5):
+            self.packet(op.SampleType.refCal, 1100)
+
+    def test_sdk_formula_calibration_slots_and_no_synthetic_voltage(self):
+        b = self.packet(op.SampleType.Measurement)
+        self.assertEqual(b.uncalibrated, 1)
+        self.calibrate()
+        self.packet(op.SampleType.Measurement, 200)
+        data = self.decoder.flush()
+        self.assertEqual(data.shape, (1, 9))
+        self.assertAlmostEqual(data[0, 0], 11 / 5000)
+        self.assertAlmostEqual(data[0, 2], 0.0001)
+        self.assertEqual(data[0, 5], 4)
+        self.assertAlmostEqual(data[0, 7], 0.0004)
+        self.assertTrue(math.isnan(data[0, 4]))
+
+    def test_drop_counter_wrap_and_sequence_fault_start_new_segment(self):
+        self.calibrate()
+        self.decoder.previous_drop = 65534
+        b = self.packet(op.SampleType.Measurement, dropped=1)
+        self.assertEqual(b.dropped, 3)
+        a = self.decoder.flush()[0]
+        self.seq = (self.seq + 2) % 16
+        b = self.packet(op.SampleType.Measurement, dropped=1)
+        z = self.decoder.flush()[0]
+        self.assertEqual(b.gaps, 1)
+        self.assertGreater(z[1], a[1])
+        self.assertGreater(z[0], a[0])
+
+    def test_short_and_invalid_packets_fail(self):
+        for raw in (b"", b"123", b"\0\0\0\4", b"\0\0\0\3" + b"\0" * 18):
+            with self.assertRaises(OSError):
+                self.decoder.packet(raw, 0)
 
 
-def test_partial_half_open_window():
-    a = samples(3)
-    a["current_a"] = [1, 2, 4]
-    s = compute_statistics(a, 0.0001, 0.0004)
-    assert s.sample_count == 2
-    assert s.valid_duration_s == pytest.approx(0.0003)
-    assert s.mean_current_a == pytest.approx(5 / 3)
-    assert s.charge_c == pytest.approx(0.0005)
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = Store(self.tmp.name)
+        self.r = self.s.create("test", {})
+
+    def test_rolling_keeps_full_samples_and_charge_units(self):
+        self.s.append(self.r, Batch(rows(), b"raw", 1))
+        result = self.s.query(self.r, 0, 10, fields=[], rolling=True)
+        s = result["stats"]
+        self.assertEqual(s["count"], 1000)
+        self.assertTrue(s["warming"])
+        self.assertEqual(s["window_s"], 10)
+        self.assertAlmostEqual(s["covered_s"], 0.2)
+        self.assertAlmostEqual(s["charge_mah"], 0.001 * 0.2 / 3.6)
+        self.assertAlmostEqual(s["energy_mwh"], 0.004 * 0.2 / 3.6)
+        self.assertEqual(result["latest"]["main_v"], 4)
+        self.s.append(self.r, Batch(rows(1000, 0.2, 0.003), b"more", 1))
+        s = self.s.query(self.r, 0, 0.1, fields=[], rolling=True)["stats"]
+        self.assertEqual(s["count"], 500)
+        self.assertAlmostEqual(s["metrics"]["main_a"]["mean"], 0.003)
+        self.assertEqual(self.s.metadata(self.r)["records"], 2000)
+
+    def test_gap_not_integrated_roi_halfopen_std_correct(self):
+        a = rows(100)
+        b = rows(100, 1, 0.002, 1)
+        self.s.append(self.r, Batch(np.vstack([a, b]), b"", 0, dropped=3, gaps=1))
+        s = self.s.query(self.r, 0, 2, fields=[])["stats"]
+        self.assertFalse(s["complete"])
+        self.assertEqual(s["covered_s"], 0.04)
+        self.assertAlmostEqual(s["charge_mah"], (0.001 + 0.002) * 0.02 / 3.6)
+        self.assertAlmostEqual(s["metrics"]["main_a"]["std"], 0.0005)
+        self.assertEqual(self.s.query(self.r, 1, 1.01, fields=[])["stats"]["count"], 50)
+
+    def test_waveform_bounded_preserves_peaks_and_raw_count(self):
+        a = rows(50000)
+        a[20001, 2] = 3
+        a[:, 7] = a[:, 2] * 4
+        self.s.append(self.r, Batch(a, b"", 0))
+        result = self.s.query(self.r, 0, 10, pixels=80, fields=["main_a"])
+        self.assertLessEqual(len(result["series"]["main_a"]["points"]), 160)
+        self.assertEqual(
+            max(y for _, y in result["series"]["main_a"]["points"] if y is not None), 3
+        )
+        self.assertEqual(result["stats"]["count"], 50000)
+
+    def test_finish_reopen_export_and_recovery(self):
+        self.s.append(self.r, Batch(rows(10), b"packets", 1))
+        self.s.finish(self.r)
+        reopened = Store(self.tmp.name)
+        self.assertEqual(reopened.list()[0]["status"], "complete")
+        self.assertEqual(len("".join(reopened.csv(self.r)).splitlines()), 11)
+        self.assertNotIn("nan", "".join(reopened.csv(self.r)))
+        with self.assertRaises(RuntimeError):
+            self.s.append(self.r, Batch(rows(1, 0.1), b"", 0))
+        other = reopened.create("interrupted", {})
+        reopened.recover()
+        self.assertEqual(reopened.metadata(other)["status"], "interrupted")
+
+    def test_invalid_ranges_ids_and_symlinks(self):
+        for a, b in [(0, float("inf")), (0, 10**400), (1, 0), (-1, 1)]:
+            with self.assertRaises(ValueError):
+                self.s.query(self.r, a, b)
+        with self.assertRaises(ValueError):
+            self.s.path("../x")
+        p = Path(self.tmp.name) / ("e" * 32 + ".sqlite")
+        p.symlink_to(self.s.path(self.r))
+        with self.assertRaises(FileNotFoundError):
+            self.s.path("e" * 32)
 
 
-def test_empty_and_single_sample():
-    s = compute_statistics(samples(0), 0, 1)
-    assert s.mean_current_a is None and s.charge_c is None
-    assert s.coverage == 0
-    s = compute_statistics(samples(1), 0, 0.0002)
-    assert s.sample_count == 1 and s.coverage == 1
-    assert s.charge_c == pytest.approx(0.00002)
+class APITests(unittest.TestCase):
+    def test_takeover_requires_access_and_only_transfers_control(self):
+        with (
+            TemporaryDirectory() as tmp,
+            TestClient(create_app(tmp, token="only-test")) as client,
+        ):
+            old, new = str(uuid.uuid4()), str(uuid.uuid4())
+            request = {"client_id": new, "takeover": True}
+            self.assertEqual(client.post("/api/control", json=request).status_code, 401)
+            client.post("/api/login", json={"token": "only-test"})
+            self.assertEqual(client.post("/api/control", json={"client_id": old}).status_code, 200)
+            before = client.get("/api/state").json()
+            self.assertEqual(
+                client.post(
+                    "/api/control", json=request, headers={"Origin": "http://foreign"}
+                ).status_code,
+                403,
+            )
+            for options in (
+                {"takeover": "true"},
+                {"takeover": 1},
+                {"release": None},
+                {"takeover": True, "release": True},
+            ):
+                self.assertEqual(
+                    client.post("/api/control", json={"client_id": new, **options}).status_code,
+                    400,
+                )
+            self.assertEqual(client.get("/api/state").json(), before)
+            for _ in range(2):
+                response = client.post("/api/control", json=request)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"owner": new})
+            self.assertEqual(client.get("/api/state").json(), dict(before, control_owner=new))
+            self.assertEqual(
+                client.post("/api/control", json={"client_id": old, "release": True}).status_code,
+                409,
+            )
+            denied = client.post(
+                "/api/actions",
+                json={
+                    "session": before["session"],
+                    "action": "connect",
+                    "request_id": str(uuid.uuid4()),
+                },
+                headers={"X-HVPM-Client": old},
+            )
+            self.assertEqual(denied.status_code, 409)
+            self.assertEqual(denied.json()["detail"], "claim control first")
+            self.assertEqual(
+                client.post("/api/control", json={"client_id": new, "release": True}).json(),
+                {"owner": None},
+            )
+
+    def test_no_auth_readonly_origin_control_and_voltage(self):
+        with TemporaryDirectory() as tmp, TestClient(create_app(tmp)) as client:
+            self.assertEqual(client.get("/api/state").status_code, 200)
+            self.assertEqual(
+                client.get("/api/state", headers={"Origin": "http://foreign"}).status_code,
+                403,
+            )
+            with client.websocket_connect("/api/live") as ws:
+                ws.send_json({})
+                self.assertIn("error", ws.receive_json())
+            request = {
+                "session": client.get("/api/state").json()["session"],
+                "request_id": str(uuid.uuid4()),
+                "action": "configure",
+                "settings": {"voltage_v": 4.21},
+            }
+            self.assertEqual(client.post("/api/actions", json=request).status_code, 400)
+            request["settings"]["voltage_v"] = 3.8
+            self.assertEqual(client.post("/api/actions", json=request).status_code, 409)
+            cid = str(uuid.uuid4())
+            self.assertEqual(client.post("/api/control", json={"client_id": cid}).status_code, 200)
+            self.assertEqual(
+                client.post("/api/control", json={"client_id": str(uuid.uuid4())}).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/actions", json=request, headers={"X-HVPM-Client": cid}
+                ).status_code,
+                409,
+            )
+
+    def test_auth_and_websocket_denied_without_key(self):
+        with (
+            TemporaryDirectory() as tmp,
+            TestClient(create_app(tmp, token="only-test")) as client,
+        ):
+            self.assertEqual(client.get("/api/state").status_code, 401)
+            with self.assertRaises(WebSocketDisconnect):
+                with client.websocket_connect("/api/live"):
+                    pass
+            self.assertEqual(
+                client.post("/api/login", json={"token": "only-test"}).status_code, 200
+            )
+            self.assertEqual(client.get("/api/state").status_code, 200)
 
 
-def test_gap_invalid_and_unknown_loss():
-    a = samples(5)[[0, 1, 3, 4]].copy()
-    a["current_a"][1] = np.nan
-    a["flags"][2] = Quality.LOSS_UNKNOWN | Quality.GAP_BEFORE
-    s = compute_statistics(a, 0, 0.001)
-    assert s.sample_count == 4 and s.valid_sample_count == 3
-    assert s.coverage == pytest.approx(0.6)
-    assert s.invalid_count == 1 and s.gap_count == 1 and s.loss_unknown
-    assert s.mean_current_a == pytest.approx(0.1)
-    assert s.charge_c == pytest.approx(0.00006)
+class EdgeTests(unittest.TestCase):
+    def test_roi_partial_last_sample_never_overstates_coverage_or_energy(self):
+        with TemporaryDirectory() as tmp:
+            s = Store(tmp)
+            r = s.create("fraction", {})
+            s.append(r, Batch(rows(3), b"", 0))
+            stats = s.query(r, 0, 0.00025, fields=[])["stats"]
+            self.assertEqual(stats["count"], 2)
+            self.assertAlmostEqual(stats["covered_s"], 0.00025)
+            self.assertAlmostEqual(stats["charge_mah"], 0.001 * 0.00025 / 3.6)
+
+    def test_invalid_rolling_flag_is_rejected(self):
+        with TemporaryDirectory() as tmp, TestClient(create_app(tmp)) as client:
+            r = client.app.state.owner.store.create("test", {})
+            self.assertEqual(
+                client.post(f"/api/records/{r}/view", json={"rolling": "false"}).status_code,
+                400,
+            )
+
+    def test_device_lock_prevents_second_workbench_without_usb_reset(self):
+        a, b = Instrument("999999999"), Instrument("999999999")
+        with patch("usb.core.find") as find:
+            dev = Mock()
+            find.return_value = dev
+            a.protocol.getValue = Mock(side_effect=[2, 0])
+            a.status = Mock(return_value={})
+            try:
+                with patch("usb.util.claim_interface"):
+                    a.connect()
+                with self.assertRaises(RuntimeError):
+                    b.connect()
+                self.assertEqual(find.call_count, 1)
+            finally:
+                with patch("usb.util.dispose_resources"):
+                    a.close()
+                    b.close()
+            dev.reset.assert_not_called()
 
 
-def test_nonfinite_voltage_and_error_flags():
-    a = samples(4)
-    a["voltage_v"][0] = np.inf
-    a["flags"][1] = Quality.DEVICE_ERROR
-    a["flags"][2] = Quality.INVALID
-    s = compute_statistics(a, 0, 0.0008)
-    assert s.valid_sample_count == 1
-    assert s.invalid_count == 3
-    assert s.coverage == pytest.approx(0.25)
-
-
-def test_chunk_invariance_preserves_spike():
-    a = samples(10000)
-    a["current_a"][5678] = 1.7
-    whole = compute_statistics(a, 0.017, 1.991)
-    chunks = compute_statistics((a[i : i + 137] for i in range(0, len(a), 137)), 0.017, 1.991)
-    assert whole.sample_count == chunks.sample_count
-    assert chunks.max_current_a == 1.7
-    assert chunks.charge_c == pytest.approx(whole.charge_c, rel=1e-13)
-    assert chunks.mean_current_a == pytest.approx(whole.mean_current_a, rel=1e-13)
-
-
-@pytest.mark.parametrize("start,end", [(1, 1), (2, 1), (-1, 1), (0, np.inf), (np.nan, 1)])
-def test_invalid_window(start, end):
-    with pytest.raises(ValueError):
-        compute_statistics(samples(), start, end)
-
-
-def test_invalid_sample_order():
-    a = samples(2)
-    a["time_s"][1] = 0.0001
-    with pytest.raises(ValueError, match="overlap"):
-        SampleBatch(a)
-    a = samples(2)
-    with pytest.raises(ValueError, match="overlap"):
-        compute_statistics([a, a], 0, 1)
-
-
-def test_capture_roundtrip_and_csv(tmp_path):
-    a = samples(7000)
-    a["flags"][321] = Quality.LOSS_UNKNOWN
-    capture = tmp_path / "source.pmcap"
-    with CaptureWriter(capture, {"device": "simulator"}) as writer:
-        writer.append(SampleBatch(a[:3333]))
-        writer.event("example", {"value": 1})
-        writer.append(SampleBatch(a[3333:]))
-    reader = CaptureReader(capture)
-    np.testing.assert_array_equal(reader.records, a)
-    assert reader.metadata["complete"] is True
-    assert reader.time_bounds == (0, 1.4)
-    assert reader.warnings and reader.metadata["loss_unknown"]
-    assert not reader.records.flags.writeable
-    csv_path = tmp_path / "capture.csv"
-    export_csv(reader, csv_path)
-    imported = tmp_path / "imported.pmcap"
-    import_csv(csv_path, imported)
-    np.testing.assert_array_equal(CaptureReader(imported).records, a)
-    with pytest.raises(FileExistsError):
-        export_csv(reader, csv_path)
-    with pytest.raises(FileExistsError):
-        CaptureWriter(capture)
-
-
-def test_selection_export_matches_support_semantics(tmp_path):
-    path = tmp_path / "capture.pmcap"
-    with CaptureWriter(path) as writer:
-        writer.append(SampleBatch(samples(10)))
-    reader = CaptureReader(path)
-    exported = tmp_path / "window.csv"
-    export_csv(reader, exported, 0.0001, 0.0004)
-    assert len(exported.read_text().splitlines()) == 3
-    selected = np.concatenate(list(reader.iter_chunks(0.0002, 0.0004, chunk_size=1)))
-    assert list(selected["index"]) == [1]
-
-
-def test_interrupted_and_partial_recovery(tmp_path):
-    path = tmp_path / "interrupted.pmcap"
-    writer = CaptureWriter(path)
-    writer.append(SampleBatch(samples(3)))
-    writer.close(complete=False)
-    with (path / "samples.bin").open("ab") as stream:
-        stream.write(b"partial")
-    reader = CaptureReader(path)
-    assert len(reader.records) == 3
-    assert len(reader.warnings) == 2
-
-
-def test_empty_capture(tmp_path):
-    path = tmp_path / "empty.pmcap"
-    CaptureWriter(path).close()
-    reader = CaptureReader(path)
-    assert reader.time_bounds == (0, 0)
-    assert list(reader.iter_chunks()) == []
-
-
-def test_writer_rejects_duplicate_batches(tmp_path):
-    writer = CaptureWriter(tmp_path / "capture.pmcap")
-    writer.append(SampleBatch(samples(2)))
-    with pytest.raises(ValueError):
-        writer.append(SampleBatch(samples(2)))
-    writer.close()
-
-
-def test_malformed_metadata_and_symlink_rejected(tmp_path):
-    path = tmp_path / "capture.pmcap"
-    CaptureWriter(path).close()
-    metadata_path = path / "metadata.json"
-    original = json.loads(metadata_path.read_text())
-    original["record_size"] += 1
-    metadata_path.write_text(json.dumps(original))
-    with pytest.raises(ValueError, match="Unsupported"):
-        CaptureReader(path)
-    original["record_size"] -= 1
-    metadata_path.write_text(json.dumps(original))
-    binary = path / "samples.bin"
-    binary.rename(path / "original.bin")
-    binary.symlink_to(path / "original.bin")
-    with pytest.raises(ValueError, match="regular"):
-        CaptureReader(path)
-
-
-def test_csv_rejects_wrong_units_and_malformed_records(tmp_path):
-    path = tmp_path / "bad.csv"
-    path.write_text("time,current_mA\n0,1\n")
-    with pytest.raises(ValueError, match="SI-unit"):
-        import_csv(path, tmp_path / "one.pmcap")
-    path.write_text(
-        "index,time_s,host_elapsed_s,current_a,voltage_v,power_w,flags,dropped\n0,0,0,1,3,999,0,0\n"
-    )
-    with pytest.raises(ValueError, match="inconsistent"):
-        import_csv(path, tmp_path / "two.pmcap")
+if __name__ == "__main__":
+    unittest.main()

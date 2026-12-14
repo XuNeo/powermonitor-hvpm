@@ -1,7 +1,6 @@
-"""Run the desktop or terminal application with `python -m powermonitor`."""
-
-from __future__ import annotations
+"""Run terminal controls or the browser instrument."""
 
 from .cli import main
 
-raise SystemExit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())

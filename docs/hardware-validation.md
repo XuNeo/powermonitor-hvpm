@@ -1,3 +1,5 @@
+> Historical desktop-version evidence; superseded by [web-integration.md](web-integration.md).
+
 # HVPM 硬件验收清单
 
 本清单用于设备首次接入时逐项确认。模拟模式已验证不等于硬件可用；macOS 与真实 HVPM 目前都属于待验证项。测试情况如实记录：未执行的项目写"未测"，不填预想结果。

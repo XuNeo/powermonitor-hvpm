@@ -8,10 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  QT_QPA_PLATFORM: offscreen
-  QT_API: pyside6
-
 jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -34,38 +30,46 @@ jobs:
             python-version: '3.13'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.9.7'
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      - name: Install Linux Qt runtime
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libegl1
+      - name: Build browser assets
+        run: npm --prefix frontends ci && npm --prefix frontends run build
       - name: Install locked dependencies
         run: uv sync --locked --extra test --group release
-      - name: Check installed dependencies
-        run: uv pip check
-      - name: Run validation suite
-        run: uv run python tools/validate.py
+      - name: Validate Python and frontend
+        run: |
+          uv pip check
+          uv run python tools/validate.py
+          npm --prefix frontends test
+      - name: Browser regression
+        if: runner.os == 'Linux'
+        run: |
+          cd frontends
+          npx playwright install --with-deps chromium
+          npm run test:browser
 
   build:
-    name: Build distributions
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.9.7'
-          enable-cache: true
           python-version: '3.13'
-      - name: Install locked release tools
-        run: uv sync --locked --group release
-      - name: Build wheel and source distribution
-        run: uv build
-      - name: Validate distributions
-        run: |
+      - run: npm --prefix frontends ci && npm --prefix frontends run build
+      - run: uv sync --locked --group release
+      - run: uv build
+      - run: |
           uv run --group release twine check --strict dist/*
           uv run python tools/check_distribution.py dist
       - uses: actions/upload-artifact@v4
@@ -75,42 +79,26 @@ jobs:
           if-no-files-found: error
 
   wheel-smoke:
-    name: Wheel smoke (${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: distributions
           path: dist
-      - name: Install Linux Qt runtime
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libegl1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Install wheel in clean environment
+      - name: Validate installed wheel without Node or Qt
         shell: bash
         run: |
           python -m venv smoke-venv
-          smoke-venv/bin/python -m pip install --upgrade pip
           smoke-venv/bin/python -m pip install dist/*.whl
           smoke-venv/bin/python -m pip check
-      - name: Validate installed command and private SDK
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
           smoke-venv/bin/powermonitor --help
-          smoke-venv/bin/python -c 'import importlib.util; assert importlib.util.find_spec("Monsoon") is None; import powermonitor._vendor.pymonsoon'
-          smoke-venv/bin/powermonitor --screenshot wheel-smoke.png
-          test -s wheel-smoke.png
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-smoke-${{ matrix.os }}
-          path: wheel-smoke.png
-          if-no-files-found: error
+          smoke-venv/bin/python -c 'import importlib.util; assert importlib.util.find_spec("Monsoon") is None; assert importlib.util.find_spec("PySide6") is None'
+          smoke-venv/bin/python tools/server_smoke.py

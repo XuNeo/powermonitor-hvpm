@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "powermonitor-hvpm"
 version = "0.2.0"
-description = "Offline-first Monsoon HVPM desktop capture and analysis"
+description = "Monsoon HVPM terminal control and browser power analysis"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 license = "MIT"
@@ -18,11 +18,11 @@ keywords = [
   "power-measurement",
   "embedded",
   "current-sensing",
-  "pyside6",
+  "power-analysis",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
-  "Environment :: X11 Applications :: Qt",
+  "Environment :: Web Environment",
   "Intended Audience :: Developers",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS :: MacOS X",
@@ -35,14 +35,17 @@ classifiers = [
   "Topic :: System :: Hardware :: Hardware Drivers",
 ]
 dependencies = [
-  "numpy>=1.25,<3",
-  "PySide6==6.8.3",
-  "pyqtgraph==0.14.0",
+  "fastapi>=0.115,<1",
+  # FastAPI's last Python 3.10 series uses the pre-1.46 telemetry API.
+  "opentelemetry-api<1.46; python_version < '3.11'",
+  "uvicorn>=0.32,<1",
+  "numpy>=2,<3",
   "pyusb>=1.3,<2",
+  "websockets>=14,<17",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10", "pytest-qt>=4.4,<5", "psutil>=6", "ruff>=0.9", "pyright>=1.1"]
+test = ["httpx>=0.27,<1", "httpx2>=0.1,<3", "ruff>=0.14,<1"]
 
 [dependency-groups]
 release = [
@@ -64,21 +67,13 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "powermonitor._vendor.pymonsoon" = ["LICENSE.txt"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-qt_api = "pyside6"
-markers = ["performance: extended performance checks", "sdk: tests against the pinned official SDK"]
-
-[tool.pyright]
-venvPath = "."
-venv = ".venv"
-include = ["src", "tests", "tools"]
-extraPaths = ["src"]
-pythonVersion = "3.10"
+"powermonitor.server" = ["static/*", "static/assets/*"]
 
 [tool.ruff]
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.ruff.format]
+exclude = ["src/powermonitor/_vendor/**"]

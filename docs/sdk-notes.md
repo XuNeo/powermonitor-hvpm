@@ -1,3 +1,5 @@
+> Historical desktop-version evidence; superseded by [web-integration.md](web-integration.md).
+
 # SDK 适配说明
 
 本文记录对官方 Python SDK 的核对结果和本项目的适配方式，供真实硬件联调时对照。事实来源：官方仓库固定 commit 的源码，以及纳入 `powermonitor._vendor.pymonsoon` 的对应模块。

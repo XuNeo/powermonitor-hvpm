@@ -1,0 +1,12 @@
+include README.md THIRD_PARTY_NOTICES.md
+recursive-include frontends/dist *
+recursive-include frontends/src *.ts *.tsx *.css
+include frontends/package.json frontends/package-lock.json frontends/index.html frontends/tsconfig.json
+include src/powermonitor/_vendor/pymonsoon/LICENSE.txt
+
+include .prettierrc.json
+recursive-include tests *.py
+recursive-include tools *.py *.sh
+recursive-include docs *.md
+include frontends/playwright.config.ts
+recursive-include frontends/tests *.ts *.mjs

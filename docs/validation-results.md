@@ -1,3 +1,5 @@
+> Historical desktop-version evidence; superseded by [web-integration.md](web-integration.md).
+
 # Linux 无硬件验证记录
 
 日期：2026-10-12。环境：Linux x86_64、Python 3.10.12、PySide6 6.8.3、pyqtgraph 0.14.0、numpy 2.2.6。官方 SDK 固定 commit `1afab10eac4468bd54f0f2256a9ed870eb5346c4`，本地依赖无冲突。

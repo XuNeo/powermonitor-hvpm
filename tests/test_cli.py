@@ -172,6 +172,21 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(code, 2)
             factory.assert_not_called()
 
+    def test_serve_disables_request_noise_without_silencing_diagnostics(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch("powermonitor.server.app.create_app", return_value=object()) as create,
+            patch("uvicorn.run") as run,
+            redirect_stderr(io.StringIO()) as log,
+        ):
+            self.assertEqual(cli.main(["serve", "--data-dir", tmp, "--no-auth"]), 0)
+        self.assertIs(run.call_args.kwargs["access_log"], False)
+        self.assertNotIn("log_level", run.call_args.kwargs)
+        self.assertNotIn("log_config", run.call_args.kwargs)
+        self.assertEqual(run.call_args.args[0], create.return_value)
+        self.assertIn("data directory:", log.getvalue())
+        self.assertIn("WARNING authentication disabled", log.getvalue())
+
     def test_web_output_uses_same_42v_validation(self):
         with TemporaryDirectory() as tmp, TestClient(create_app(tmp)) as client:
             payload = {"action": "configure", "settings": {"voltage_v": 4.21}}

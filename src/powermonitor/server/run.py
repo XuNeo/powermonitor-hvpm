@@ -32,6 +32,7 @@ def serve(args):
         host=args.host,
         port=args.port,
         workers=1,
+        access_log=False,
         ws_max_size=8192,
         ws_max_queue=1,
     )

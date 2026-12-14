@@ -6,7 +6,7 @@ import time
 import uuid
 from copy import deepcopy
 
-from powermonitor.device.hvpm import Instrument, validate_settings
+from powermonitor.device.hvpm import Instrument, devices, validate_settings
 
 
 class Owner:
@@ -197,7 +197,15 @@ class Owner:
             if self.instrument:
                 self.instrument.close()
                 self.instrument = None
-            m = self.factory(self.serial)
+            serial = self.serial
+            if serial is None:
+                found = devices()
+                if not found:
+                    raise OSError("No HVPM found; attach the instrument and retry Connect")
+                if len(found) != 1:
+                    raise ValueError("Multiple instruments found; restart with --serial from scan")
+                serial = found[0]["serial"]
+            m = self.factory(serial)
             try:
                 device = m.connect()
             except Exception:
@@ -272,11 +280,10 @@ class Owner:
             )
 
     def _run(self):
-        if self.serial:
-            try:
-                self._execute({"action": "connect"})
-            except Exception as exc:
-                self._set(state="offline", error=str(exc))
+        try:
+            self._execute({"action": "connect"})
+        except Exception as exc:
+            self._set(state="offline", error=str(exc))
         while not self.quit.is_set():
             try:
                 job, body = self.commands.get(
@@ -294,6 +301,8 @@ class Owner:
                 except Exception as exc:
                     with self.lock:
                         job.update(status="failed", error=str(exc))
+                    if body["action"] == "connect" and self.instrument is None:
+                        self._set(state="offline", device=None, error=str(exc))
                     # A failed mutating USB operation has uncertain effects.
                     if body["action"] in (
                         "configure",

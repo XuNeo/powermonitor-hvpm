@@ -40,7 +40,9 @@ def parser():
         cmd.add_argument("--serial", help="omit when exactly one instrument is attached")
         cmd.add_argument("--json", action="store_true", help="machine-readable stdout")
     serve = sub.add_parser("serve", help="start the browser UI; no automatic acquisition")
-    serve.add_argument("--serial", help="omit for offline history only")
+    serve.add_argument(
+        "--serial", help="omit to auto-connect when exactly one instrument is attached"
+    )
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument("--data-dir", type=Path, default=Path.cwd())

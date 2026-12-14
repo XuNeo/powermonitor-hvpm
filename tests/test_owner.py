@@ -4,7 +4,7 @@ import time
 import unittest
 import uuid
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from powermonitor.device.hvpm import Batch
 from powermonitor.recording.store import Store
@@ -14,6 +14,7 @@ from tests.test_core import rows
 
 class Fake:
     def __init__(self, serial):
+        self.serial = serial
         self._packets = queue.Queue()
         self.sampling = False
         self.t = 0
@@ -26,7 +27,7 @@ class Fake:
         return self.status()
 
     def status(self):
-        return {"serial": "mock", "voltage_v": 3.8, "output_enabled": None}
+        return {"serial": self.serial, "voltage_v": 3.8, "output_enabled": None}
 
     def start(self, offset=0, segment=0):
         self.calls.append("start")
@@ -66,6 +67,135 @@ def wait(fn):
             return value
         time.sleep(0.005)
     raise AssertionError("timeout")
+
+
+class ConnectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(tmp.name)
+        discovery = patch("powermonitor.server.owner.devices", return_value=[])
+        self.scan = discovery.start()
+        self.addCleanup(discovery.stop)
+        self.factory = Mock(side_effect=Fake)
+
+    def start(self, serial=None):
+        owner = Owner(self.store, serial, self.factory)
+        owner.start()
+        self.addCleanup(owner.close)
+        wait(lambda: owner.state()["state"] == "idle" or owner.state()["error"])
+        return owner
+
+    def reconnect(self, owner):
+        client = str(uuid.uuid4())
+        owner.claim(client)
+        job = owner.submit(
+            {
+                "action": "connect",
+                "session": owner.state()["session"],
+                "request_id": str(uuid.uuid4()),
+            },
+            client,
+        )
+        wait(lambda: owner.jobs[job["id"]]["status"] in ("succeeded", "failed"))
+        return owner.jobs[job["id"]]
+
+    def test_default_connects_unique_device_without_sampling_or_output_changes(self):
+        threads = []
+
+        def discover():
+            threads.append(threading.current_thread().name)
+            return [{"serial": "36612"}]
+
+        self.scan.side_effect = discover
+        owner = self.start()
+        self.factory.assert_called_once_with("36612")
+        self.assertEqual(threads, ["hvpm-owner"])
+        self.assertEqual(owner.state()["device"]["serial"], "36612")
+        self.assertEqual(owner.instrument.calls, ["connect"])
+        self.assertIsNone(owner.state()["record_id"])
+        self.assertEqual(owner.state()["received"], 0)
+        self.assertEqual(self.store.list(), [])
+
+    def test_explicit_serial_skips_discovery(self):
+        owner = self.start("36612")
+        self.scan.assert_not_called()
+        self.factory.assert_called_once_with("36612")
+        self.assertEqual(owner.instrument.calls, ["connect"])
+
+    def test_connect_queued_during_startup_does_not_hide_connected_device(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def discover():
+            entered.set()
+            if not release.wait(3):
+                raise OSError("test discovery timed out")
+            return [{"serial": "36612"}]
+
+        self.scan.side_effect = discover
+        owner = Owner(self.store, factory=self.factory)
+        owner.start()
+        self.addCleanup(owner.close)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(3))
+        client = str(uuid.uuid4())
+        owner.claim(client)
+        job = owner.submit(
+            {
+                "action": "connect",
+                "session": owner.state()["session"],
+                "request_id": str(uuid.uuid4()),
+            },
+            client,
+        )
+        release.set()
+        wait(lambda: owner.jobs[job["id"]]["status"] == "failed")
+        self.assertEqual(owner.state()["state"], "idle")
+        self.assertEqual(owner.state()["device"]["serial"], "36612")
+        self.assertIsNone(owner.state()["error"])
+        self.assertEqual(owner.instrument.calls, ["connect"])
+
+    def test_missing_device_keeps_history_available_and_can_retry(self):
+        rid = self.store.create("history", {})
+        self.store.finish(rid)
+        owner = self.start()
+        self.assertEqual(owner.state()["state"], "offline")
+        self.assertIn("No HVPM", owner.state()["error"])
+        self.factory.assert_not_called()
+        self.assertEqual(self.store.metadata(rid)["name"], "history")
+        self.scan.return_value = [{"serial": "36612"}]
+        self.assertEqual(self.reconnect(owner)["status"], "succeeded")
+        self.assertEqual(owner.state()["state"], "idle")
+        self.assertIsNone(owner.state()["error"])
+        self.assertEqual(owner.instrument.calls, ["connect"])
+
+    def test_multiple_devices_require_serial_without_opening_either(self):
+        self.scan.return_value = [{"serial": "36612"}, {"serial": "36613"}]
+        owner = self.start()
+        self.assertEqual(owner.state()["state"], "offline")
+        self.assertIn("--serial", owner.state()["error"])
+        self.factory.assert_not_called()
+
+    def test_scan_failure_is_visible_and_retry_updates_error(self):
+        self.scan.side_effect = OSError("USB access denied")
+        owner = self.start()
+        self.assertEqual(owner.state()["error"], "USB access denied")
+        self.scan.side_effect = OSError("USB unavailable")
+        self.assertEqual(self.reconnect(owner)["status"], "failed")
+        self.assertEqual(owner.state()["error"], "USB unavailable")
+        self.factory.assert_not_called()
+
+    def test_failed_connection_closes_handle_and_retry_can_succeed(self):
+        self.scan.return_value = [{"serial": "36612"}]
+        failed = Fake("36612")
+        failed.connect = Mock(side_effect=OSError("instrument busy"))
+        self.factory.side_effect = [failed, Fake("36612")]
+        owner = self.start()
+        self.assertEqual(owner.state()["error"], "instrument busy")
+        self.assertTrue(failed.closed)
+        self.assertIsNone(owner.instrument)
+        self.assertEqual(self.reconnect(owner)["status"], "succeeded")
+        self.assertEqual(owner.instrument.calls, ["connect"])
 
 
 class OwnerTests(unittest.TestCase):

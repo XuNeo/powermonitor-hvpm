@@ -1,4 +1,4 @@
-"""Offline installed-wheel smoke. No serial number, device access or recordings."""
+"""Offline installed-wheel smoke. Mock discovery to avoid all USB access."""
 
 import socket
 import subprocess
@@ -16,8 +16,10 @@ with tempfile.TemporaryDirectory() as directory:
     process = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "powermonitor",
+            "-c",
+            "from unittest.mock import patch; from powermonitor.cli import main; "
+            "patch('powermonitor.server.owner.devices', return_value=[]).start(); "
+            "raise SystemExit(main())",
             "serve",
             "--port",
             str(port),

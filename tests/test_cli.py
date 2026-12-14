@@ -21,6 +21,11 @@ from tests.test_core import rows
 
 
 class CommandTests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch("powermonitor.server.owner.devices", return_value=[])
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def invoke(self, args, instrument=None, found=None):
         out, err = io.StringIO(), io.StringIO()
         with (

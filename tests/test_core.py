@@ -224,6 +224,11 @@ class StorageTests(unittest.TestCase):
 
 
 class APITests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch("powermonitor.server.owner.devices", return_value=[])
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def test_takeover_requires_access_and_only_transfers_control(self):
         with (
             TemporaryDirectory() as tmp,
@@ -325,6 +330,11 @@ class APITests(unittest.TestCase):
 
 
 class EdgeTests(unittest.TestCase):
+    def setUp(self):
+        discovery = patch("powermonitor.server.owner.devices", return_value=[])
+        discovery.start()
+        self.addCleanup(discovery.stop)
+
     def test_roi_partial_last_sample_never_overstates_coverage_or_energy(self):
         with TemporaryDirectory() as tmp:
             s = Store(tmp)

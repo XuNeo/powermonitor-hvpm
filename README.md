@@ -14,7 +14,7 @@ npm --prefix frontends run build
 uv sync --locked --extra test
 uv run powermonitor --help
 uv run powermonitor scan
-uv run powermonitor serve --serial 36612 --host 0.0.0.0 --port 8081 --no-auth
+uv run powermonitor serve --host 0.0.0.0 --no-auth
 ```
 
 发布 wheel 已包含网页，安装后不需要 Node。
@@ -22,7 +22,9 @@ uv run powermonitor serve --serial 36612 --host 0.0.0.0 --port 8081 --no-auth
 本次整合的软件验证在 Linux 进行，不冒称已完成 macOS 实机验证。
 
 `serve` 默认监听 `127.0.0.1:8080`，数据目录为启动时的当前路径，
-可用 `--data-dir PATH` 指定。省略 `--serial` 为离线历史模式，不接触 USB。
+可用 `--data-dir PATH` 指定。省略 `--serial` 时自动发现并连接唯一的一台仪器，
+只读取状态，不启动采样、不修改输出。多台仪器时用 `--serial` 指定；
+未找到设备或连接失败时仍可查看历史记录，页面显示原因，接好设备后点击“重新连接仪器”。
 默认对外监听需要访问 key；`--no-auth` 仅用于可信网络，网络可达用户均能取得仪器控制权。
 网页支持申请、释放和确认接管控制权；已受理操作不因接管而取消。
 
